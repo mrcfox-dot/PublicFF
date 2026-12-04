@@ -47,6 +47,7 @@ MIN_STDDEV = 1.5
 FALLBACK_MEAN = 2.0
 STDDEV_RATIO_BY_ELEMENT_TYPE = {1: 0.55, 2: 0.65, 3: 0.85, 4: 0.90}  # GK, DEF, MID, FWD
 DEFAULT_STDDEV_RATIO = 0.8
+UNAVAILABLE_STATUSES = {"i", "s", "u", "n"}  # injured, suspended, unavailable, not registered (excludes 'a'/'d')
 
 FDR_ADJUSTMENT_PER_LEVEL = 0.08  # fraction of mean shifted per FDR point away from neutral (3)
 FDR_FACTOR_FLOOR = 0.4  # even FDR 5 never discounts a player to less than 40% of their base mean
@@ -121,10 +122,18 @@ def _project_player(
     ep_by_element: Dict[int, float],
     team_by_element: Dict[int, int],
     fixture_difficulty_by_team: Dict[int, List[int]],
+    status_by_element: Optional[Dict[int, str]] = None,
 ) -> PlayerProjection:
-    mean = ep_by_element.get(element_id) or FALLBACK_MEAN
-    if mean <= 0:
-        mean = FALLBACK_MEAN
+    # A confirmed-unavailable player (suspended/injured/not registered) legitimately has
+    # ep_next == 0.0 from the FPL API - that must NOT be treated as "no data" and bumped
+    # up to FALLBACK_MEAN, or a suspended player ends up projected as merely mediocre
+    # instead of correctly near-zero.
+    if status_by_element is not None and status_by_element.get(element_id, "a") in UNAVAILABLE_STATUSES:
+        mean = 0.0
+    else:
+        mean = ep_by_element.get(element_id) or FALLBACK_MEAN
+        if mean <= 0:
+            mean = FALLBACK_MEAN
     mean = max(0.0, _fixture_adjusted_mean(mean, team_by_element.get(element_id), fixture_difficulty_by_team))
     ratio = STDDEV_RATIO_BY_ELEMENT_TYPE.get(ctx.element_types.get(element_id), DEFAULT_STDDEV_RATIO)
     return PlayerProjection(
@@ -238,7 +247,8 @@ def build_live_captain_battle_inputs(
         if state.vice_captain_id is not None:
             required_ids.add(state.vice_captain_id)
     projections = {
-        eid: _project_player(eid, ctx, ep_by_element, team_by_element, fixture_difficulty_by_team) for eid in required_ids
+        eid: _project_player(eid, ctx, ep_by_element, team_by_element, fixture_difficulty_by_team, status_by_element)
+        for eid in required_ids
     }
 
     chris = manager_states[chris_entry_id]
@@ -353,7 +363,10 @@ def _projection_for(inputs: LiveCaptainBattleInputs, player_id: int, fallback: P
     comparison (see ``_evaluate_swap_candidate``) has to rank them too."""
     if player_id in inputs.projections:
         return inputs.projections[player_id]
-    return _project_player(player_id, inputs.ctx, inputs.ep_by_element, inputs.team_by_element, inputs.fixture_difficulty_by_team)
+    return _project_player(
+        player_id, inputs.ctx, inputs.ep_by_element, inputs.team_by_element, inputs.fixture_difficulty_by_team,
+        inputs.status_by_element,
+    )
 
 
 def _evaluate_swap_candidate(
@@ -385,7 +398,8 @@ def _evaluate_swap_candidate(
 
     ctx = inputs.ctx
     projection = _project_player(
-        swap_in_player_id, ctx, inputs.ep_by_element, inputs.team_by_element, inputs.fixture_difficulty_by_team
+        swap_in_player_id, ctx, inputs.ep_by_element, inputs.team_by_element, inputs.fixture_difficulty_by_team,
+        inputs.status_by_element,
     )
     swap_in_type = ctx.element_types.get(swap_in_player_id)
     position_label = POSITION_LABELS.get(swap_in_type, "player")
@@ -512,7 +526,6 @@ def evaluate_bench_candidate(
     return _evaluate_swap_candidate(inputs, bench_player_id, config, objective, source_label="Started from your bench")
 
 
-UNAVAILABLE_STATUSES = {"i", "s", "u", "n"}  # injured, suspended, unavailable, not registered (excludes 'a'/'d')
 DEFAULT_SHORTLIST_SIZE = 15
 
 
@@ -554,7 +567,9 @@ def suggest_top_transfer_candidates(
 
     shortlist = sorted(
         eligible_ids,
-        key=lambda eid: -_project_player(eid, ctx, inputs.ep_by_element, inputs.team_by_element, inputs.fixture_difficulty_by_team).projected_mean_points,
+        key=lambda eid: -_project_player(
+            eid, ctx, inputs.ep_by_element, inputs.team_by_element, inputs.fixture_difficulty_by_team, inputs.status_by_element
+        ).projected_mean_points,
     )[:shortlist_size]
 
     higher_is_better = OBJECTIVES[objective]
